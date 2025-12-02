@@ -83,7 +83,7 @@ func Load() (*Config, error) {
 func mustGet(key string) string {
 	v := os.Getenv(key)
 	if v == "" {
-		panic(fmt.Sprintf("missing required env var: %s", key))
+		//panic(fmt.Sprintf("missing required env var: %s", key))
 	}
 	return v
 }

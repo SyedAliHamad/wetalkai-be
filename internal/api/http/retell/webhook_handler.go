@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"io/ioutil"
+	"log"
 	"net/http"
 	"time"
 
@@ -24,6 +25,10 @@ type RetellService interface {
 	// AssembleContext builds the small, token-budgeted context for a caller phone number.
 	// It must be fast (cache-first) and suitable for embedding directly into the agent prompt.
 	AssembleContext(ctx context.Context, fromNumber string) (map[string]interface{}, error)
+
+	SaveCallStarted(ctx context.Context, payload map[string]interface{}) error
+	SaveCallEnded(ctx context.Context, payload map[string]interface{}) error
+	SaveCallAnalyzed(ctx context.Context, payload map[string]interface{}) error
 }
 
 type ToolService interface {
@@ -67,6 +72,9 @@ type webhookPayloadUnstructured map[string]interface{}
 // WebhookHandler handles incoming Retell webhook events.
 // Routes: POST /retell/webhook
 func (h *Handler) WebhookHandler(c *fiber.Ctx) error {
+
+	log.Println("------------------------webhook handler-----------------------")
+	fmt.Println("------------------------webhook handler-----------------------")
 	// Read raw body for signature verification and parsing.
 	raw := c.Body()
 	if len(raw) == 0 {
@@ -107,34 +115,36 @@ func (h *Handler) WebhookHandler(c *fiber.Ctx) error {
 	}
 
 	h.Logger.Info("received retell webhook", zap.String("event", eventName))
+	log.Println("event", eventName)
 
 	// Route based on event type
 	switch eventName {
-	case "call.started", "call.start":
+	case "call_started", "call.start":
+		if err := h.RetellSvc.SaveCallStarted(ctx, payload); err != nil {
+			h.Logger.Error("DB SAVE FAILED (call_started)", zap.Error(err), zap.Any("payload", payload))
+		}
 		return h.handleCallStarted(c, payload)
-	case "call.ended", "call.end":
-		// fire-and-forget: enqueue heavy processing
-		_ = h.ToolSvc.EnqueueAsync(ctx, "call.ended", payload)
+
+	case "call_ended", "call.end":
+		err := h.RetellSvc.SaveCallEnded(ctx, payload)
+		if err != nil {
+			h.Logger.Error("DB SAVE FAILED (call_ended)", zap.Error(err), zap.Any("payload", payload))
+		}
 		return c.SendStatus(http.StatusNoContent)
-	case "agent.tool_call", "tool.call":
-		// Synchronous tool-call: must reply with tool result quickly
-		return h.handleAgentToolCall(c, payload)
+
+	case "call_analyzed":
+		err := h.RetellSvc.SaveCallAnalyzed(ctx, payload)
+		if err != nil {
+			h.Logger.Error("DB SAVE FAILED (call_Analyzed)", zap.Error(err), zap.Any("payload", payload))
+		}
+		return c.SendStatus(http.StatusNoContent)
 	default:
 		// Unknown event: enqueue for analytics, logging, or later handling
 		_ = h.ToolSvc.EnqueueAsync(ctx, "event.unknown", payload)
 		h.Logger.Info("unknown retell event, enqueued for background processing", zap.String("event", eventName))
 		return c.SendStatus(http.StatusNoContent)
 	}
-}
 
-// --- private helpers ---
-
-// callStartedRequest is a simplified shape for the incoming call.started event.
-type callStartedRequest struct {
-	CallID     string `json:"call_id,omitempty"`
-	FromNumber string `json:"from_number,omitempty"`
-	ToNumber   string `json:"to_number,omitempty"`
-	// vendor-specific fields allowed in the unstructured payload
 }
 
 // callStartedResponse is the object we return to Retell to inject context into the agent.
@@ -174,45 +184,45 @@ func (h *Handler) handleCallStarted(c *fiber.Ctx, rawPayload webhookPayloadUnstr
 	return c.Status(http.StatusOK).JSON(resp)
 }
 
-// handleAgentToolCall handles synchronous agent tool-calls coming from Retell (e.g. "create_ticket")
-func (h *Handler) handleAgentToolCall(c *fiber.Ctx, rawPayload webhookPayloadUnstructured) error {
-	// Extract action / tool name and payload
-	action, _ := rawPayload["action"].(string)
-	toolPayload := map[string]interface{}{}
+// // handleAgentToolCall handles synchronous agent tool-calls coming from Retell (e.g. "create_ticket")
+// func (h *Handler) handleAgentToolCall(c *fiber.Ctx, rawPayload webhookPayloadUnstructured) error {
+// 	// Extract action / tool name and payload
+// 	action, _ := rawPayload["action"].(string)
+// 	toolPayload := map[string]interface{}{}
 
-	// Some payloads may nest data in "data" or "payload"
-	if d, ok := rawPayload["data"].(map[string]interface{}); ok {
-		toolPayload = d
-	} else if p, ok := rawPayload["payload"].(map[string]interface{}); ok {
-		toolPayload = p
-	} else {
-		// attempt to use entire payload as toolPayload (defensive)
-		toolPayload = rawPayload
-	}
+// 	// Some payloads may nest data in "data" or "payload"
+// 	if d, ok := rawPayload["data"].(map[string]interface{}); ok {
+// 		toolPayload = d
+// 	} else if p, ok := rawPayload["payload"].(map[string]interface{}); ok {
+// 		toolPayload = p
+// 	} else {
+// 		// attempt to use entire payload as toolPayload (defensive)
+// 		toolPayload = rawPayload
+// 	}
 
-	if action == "" {
-		h.Logger.Error("tool_call missing action")
-		return c.Status(http.StatusBadRequest).JSON(fiber.Map{"error": "missing action"})
-	}
+// 	if action == "" {
+// 		h.Logger.Error("tool_call missing action")
+// 		return c.Status(http.StatusBadRequest).JSON(fiber.Map{"error": "missing action"})
+// 	}
 
-	// Execute synchronously but with a timeout; if it times out, return a pending response.
-	ctx, cancel := context.WithTimeout(context.Background(), h.SyncTimeout)
-	defer cancel()
+// 	// Execute synchronously but with a timeout; if it times out, return a pending response.
+// 	ctx, cancel := context.WithTimeout(context.Background(), h.SyncTimeout)
+// 	defer cancel()
 
-	result, err := h.ToolSvc.ExecuteSync(ctx, action, toolPayload)
-	if err != nil {
-		// Distinguish between transient/timeout vs permanent error if possible.
-		if errors.Is(err, context.DeadlineExceeded) {
-			h.Logger.Info("tool execution timed out, enqueueing async fallback", zap.String("action", action))
-			// Best-effort enqueue async job so the action still runs later.
-			_ = h.ToolSvc.EnqueueAsync(c.Context(), action, toolPayload)
-			// Standard pending response (depends on Retell schema expectations)
-			return c.Status(http.StatusAccepted).JSON(fiber.Map{"status": "pending", "reason": "tool execution timed out"})
-		}
-		h.Logger.Error("tool execution failed", zap.String("action", action), zap.Error(err))
-		return c.Status(http.StatusInternalServerError).JSON(fiber.Map{"error": "tool execution failed"})
-	}
+// 	result, err := h.ToolSvc.ExecuteSync(ctx, action, toolPayload)
+// 	if err != nil {
+// 		// Distinguish between transient/timeout vs permanent error if possible.
+// 		if errors.Is(err, context.DeadlineExceeded) {
+// 			h.Logger.Info("tool execution timed out, enqueueing async fallback", zap.String("action", action))
+// 			// Best-effort enqueue async job so the action still runs later.
+// 			_ = h.ToolSvc.EnqueueAsync(c.Context(), action, toolPayload)
+// 			// Standard pending response (depends on Retell schema expectations)
+// 			return c.Status(http.StatusAccepted).JSON(fiber.Map{"status": "pending", "reason": "tool execution timed out"})
+// 		}
+// 		h.Logger.Error("tool execution failed", zap.String("action", action), zap.Error(err))
+// 		return c.Status(http.StatusInternalServerError).JSON(fiber.Map{"error": "tool execution failed"})
+// 	}
 
-	// Successful synchronous result — return it directly to Retell.
-	return c.Status(http.StatusOK).JSON(result)
-}
+// 	// Successful synchronous result — return it directly to Retell.
+// 	return c.Status(http.StatusOK).JSON(result)
+// }

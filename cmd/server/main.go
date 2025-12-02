@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/signal"
 	"sync"
@@ -60,6 +61,7 @@ func (a *ProfileAdapter) GetByPhone(ctx context.Context, phone string) (map[stri
 type retellSvcImpl struct {
 	verifier *retell.HMACSHA256Verifier
 	builder  *corepipeline.CallContextBuilder
+	db       *db.Postgres
 }
 
 func (r *retellSvcImpl) VerifySignature(ctx context.Context, rawBody []byte, signatureHeader string) error {
@@ -67,6 +69,33 @@ func (r *retellSvcImpl) VerifySignature(ctx context.Context, rawBody []byte, sig
 }
 func (r *retellSvcImpl) AssembleContext(ctx context.Context, fromNumber string) (map[string]interface{}, error) {
 	return r.builder.Build(ctx, fromNumber)
+}
+
+func (r *retellSvcImpl) SaveCallStarted(ctx context.Context, payload map[string]interface{}) error {
+	log.Println("inside call started")
+	call, ok := payload["call"].(map[string]interface{})
+	if !ok {
+		return nil // defensive: nothing to save
+	}
+	return r.db.SaveCallStarted(ctx, call)
+}
+
+func (r *retellSvcImpl) SaveCallEnded(ctx context.Context, payload map[string]interface{}) error {
+	log.Println("inside call ended")
+	call, ok := payload["call"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	return r.db.SaveCallEnded(ctx, call)
+}
+
+func (r *retellSvcImpl) SaveCallAnalyzed(ctx context.Context, payload map[string]interface{}) error {
+	log.Println("inside call analyzed")
+	call, ok := payload["call"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	return r.db.SaveCallAnalyzed(ctx, call)
 }
 
 type TicketHistoryAdapter struct {
@@ -201,7 +230,11 @@ func main() {
 
 	// signature verifier — use real implementation from internal/core/retell
 	retellVerifier := retell.NewHMACSHA256Verifier(cfg.RetellAPIKey, slog)
-	retellSvc := &retellSvcImpl{verifier: retellVerifier, builder: callContextBuilder}
+	retellSvc := &retellSvcImpl{
+		verifier: retellVerifier,
+		builder:  callContextBuilder,
+		db:       pg,
+	}
 	retellHandler := retellhttp.NewHandler(retellSvc, toolSvc, slog)
 
 	// AuthService — supports JWKS (if JWKS_URL provided) or HMAC secret fallback + API_KEYS csv
