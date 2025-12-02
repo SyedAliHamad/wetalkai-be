@@ -1,22 +1,24 @@
 package main
 
 import (
-	"context"
+	"database/sql"
 	"log"
 	"os"
+	"strconv"
+
+	_ "github.com/lib/pq" // Postgres driver
 
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
+	"github.com/golang-migrate/migrate/v4/source/file"
 	"go.uber.org/zap"
 
 	"github.com/salihamad/ai-agent/infra/config"
 	pkglogger "github.com/salihamad/ai-agent/pkg/logger"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
-	// Load config (same config.go used by main server)
+	// Load app config
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("failed to load config: %v", err)
@@ -26,56 +28,79 @@ func main() {
 	logger, _ := pkglogger.NewProduction("info")
 	logger.Info("Running migrations...")
 
-	// Connect to Postgres
-	pool, err := pgxpool.New(context.Background(), cfg.PostgresDSN)
+	// Open DB using database/sql (REQUIRED by golang-migrate)
+	db, err := sql.Open("postgres", cfg.PostgresDSN)
 	if err != nil {
-		logger.Fatal("failed to connect to Postgres", zap.Error(err))
+		logger.Fatal("failed to connect to database", zap.Error(err))
 	}
-	defer pool.Close()
+	defer db.Close()
 
-	// Migration DB driver
-	dbInstance, err := pool.Acquire(context.Background())
-	if err != nil {
-		logger.Fatal("failed to acquire DB connection", zap.Error(err))
+	// Verify DB connection
+	if err := db.Ping(); err != nil {
+		logger.Fatal("database ping failed", zap.Error(err))
 	}
-	defer dbInstance.Release()
 
-	driver, err := postgres.WithInstance(dbInstance.Conn().PgConn().Conn(), &postgres.Config{})
+	// Migration driver
+	driver, err := postgres.WithInstance(db, &postgres.Config{})
 	if err != nil {
 		logger.Fatal("failed to create migration driver", zap.Error(err))
 	}
 
-	// Path to migrations folder
-	migrationPath := "file://internal/infra/db/migrations"
+	// Path to migrations (keep your folder structure)
+	migrationPath := "./infra/db/migrations"
+
+	// Register "file://" source
+	_, err = (&file.File{}).Open("file://" + migrationPath)
+	if err != nil {
+		logger.Fatal("failed to open migrations folder", zap.Error(err))
+	}
 
 	m, err := migrate.NewWithDatabaseInstance(
-		migrationPath,
+		"file://"+migrationPath,
 		"postgres",
 		driver,
 	)
 	if err != nil {
-		logger.Fatal("failed to initialize migrate", zap.Error(err))
+		logger.Fatal("failed to initialize migration engine", zap.Error(err))
 	}
 
-	// Command: migrate up
-	if len(os.Args) == 1 || os.Args[1] == "up" {
-		logger.Info("applying migrations...")
+	// Parse command
+	cmd := "up"
+	if len(os.Args) > 1 {
+		cmd = os.Args[1]
+	}
+
+	switch cmd {
+	case "up":
+		logger.Info("Applying migrations...")
 		if err := m.Up(); err != nil && err != migrate.ErrNoChange {
 			logger.Fatal("migration failed", zap.Error(err))
 		}
-		logger.Info("migrations applied successfully")
-		return
-	}
+		logger.Info("Migrations applied successfully")
 
-	// Command: migrate down
-	if os.Args[1] == "down" {
-		logger.Warn("rolling back last migration...")
+	case "down":
+		logger.Warn("Rolling back last migration...")
 		if err := m.Steps(-1); err != nil {
 			logger.Fatal("rollback failed", zap.Error(err))
 		}
-		logger.Info("rollback successful")
-		return
-	}
+		logger.Info("Rollback successful")
 
-	logger.Fatal("unknown command. use: migrate up | migrate down")
+	case "force":
+		if len(os.Args) < 3 {
+			logger.Fatal("usage: migrate force <version>")
+		}
+		version := os.Args[2]
+		logger.Warn("Forcing version...", zap.String("version", version))
+		verNum, err := strconv.Atoi(version)
+		if err != nil {
+			logger.Fatal("invalid version number", zap.Error(err))
+		}
+		if err := m.Force(verNum); err != nil {
+			logger.Fatal("force failed", zap.Error(err))
+		}
+		logger.Info("Force successful")
+
+	default:
+		logger.Fatal("unknown command. Use: up | down | force")
+	}
 }

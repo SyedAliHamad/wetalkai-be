@@ -196,23 +196,19 @@ func main() {
 	toolExecutor := &ToolExecutorAdapter{TicketTool: ticketTool, CustomerTool: customerTool, Queue: streams, Logger: slog}
 	orchestrator := corellm.NewOrchestrator(openai, memRetriever, toolExecutor, promptBuilder, slog)
 
+	toolSvc := &toolSvcWrapper{exec: toolExecutor, q: streams}
+	toolHandler := retellhttp.NewToolHandler(toolSvc, slog)
+
 	// signature verifier — use real implementation from internal/core/retell
-	retellSecret := os.Getenv("RETELL_WEBHOOK_SECRET")
-	if retellSecret == "" {
-		retellSecret = cfg.RetellAPIKey // fallback if explicit webhook secret not provided
-	}
-	retellVerifier := retell.NewHMACSHA256Verifier(retellSecret, slog)
+	retellVerifier := retell.NewHMACSHA256Verifier(cfg.RetellAPIKey, slog)
+	retellSvc := &retellSvcImpl{verifier: retellVerifier, builder: callContextBuilder}
+	retellHandler := retellhttp.NewHandler(retellSvc, toolSvc, slog)
 
 	// AuthService — supports JWKS (if JWKS_URL provided) or HMAC secret fallback + API_KEYS csv
 	jwksURL := os.Getenv("JWKS_URL")
 	jwtHMACSecret := os.Getenv("JWT_HMAC_SECRET")
 	apiKeysCSV := os.Getenv("API_KEYS") // comma separated
 	authSvc := auth.NewAuthService(jwksURL, jwtHMACSecret, apiKeysCSV, slog)
-	toolSvc := &toolSvcWrapper{exec: toolExecutor, q: streams}
-	retellSvc := &retellSvcImpl{verifier: retellVerifier, builder: callContextBuilder}
-
-	retellHandler := retellhttp.NewHandler(retellSvc, toolSvc, slog)
-	toolHandler := retellhttp.NewToolHandler(toolSvc, slog)
 	callLogsHandler := adminhttp.NewCallLogsHandler(pg, slog)
 
 	// router deps

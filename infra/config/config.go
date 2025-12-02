@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"time"
+	"github.com/joho/godotenv"
 )
 
 // Config is the full application configuration.
@@ -43,6 +44,9 @@ type Config struct {
 
 // Load loads config from environment variables with defaults & validation.
 func Load() (*Config, error) {
+	  // Load .env if present
+    _ = godotenv.Load()
+
 	cfg := &Config{
 		Port:               getEnv("PORT", "8080"),
 		PostgresDSN:        mustGet("POSTGRES_DSN"),

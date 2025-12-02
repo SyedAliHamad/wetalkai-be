@@ -44,6 +44,30 @@ func NewRouter(deps RouterDeps) *fiber.App {
 	// health & metrics
 	app.Get("/healthz", func(c *fiber.Ctx) error { return c.SendString("ok") })
 
+		// -------------- DEBUG ENDPOINT (DEV ONLY) --------------
+	// Completely bypasses signature verification.
+	// This will help us inspect Retell's real payload + signature.
+	app.Post("/debug/retell", func(c *fiber.Ctx) error {
+		rawBody := c.Body()
+		signature := c.Get("X-Retell-Signature")
+		allHeaders := c.GetReqHeaders()
+
+		// Log everything
+		deps.Logger.Info("DEBUG RETELL WEBHOOK RECEIVED",
+			zap.ByteString("raw_body", rawBody),
+			zap.String("signature", signature),
+			zap.Any("headers", allHeaders),
+		)
+
+		// Return debug info back
+		return c.JSON(fiber.Map{
+			"message":   "debug webhook received",
+			"signature": signature,
+			"headers":   allHeaders,
+			"rawBody":   string(rawBody),
+		})
+	})
+
 	// instantiate middleware
 	authMw := middleware.NewAuthMiddleware(deps.AuthSvc, deps.Logger)
 	optionalAuth := middleware.NewOptionalAuthMiddleware(deps.AuthSvc, deps.Logger)

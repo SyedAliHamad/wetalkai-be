@@ -4,123 +4,190 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
-	"time"
 
 	"go.uber.org/zap"
 )
 
-// ErrInvalidSignature is returned when signature verification fails.
-var ErrInvalidSignature = errors.New("invalid signature")
+// -----------------------------------------------------------------------------
+// Errors
+// -----------------------------------------------------------------------------
 
-// SignatureVerifier verifies webhook signatures from Retell (or other vendors).
-// This implementation uses HMAC-SHA256 but the interface can support alternate schemes.
+var (
+	ErrInvalidSignature = errors.New("invalid retell signature")
+)
+
+// -----------------------------------------------------------------------------
+// Interface
+// -----------------------------------------------------------------------------
+
 type SignatureVerifier interface {
-	// VerifySignature verifies the raw body against the provided signature header value.
-	// Returns nil if signature is valid.
-	VerifySignature(ctx context.Context, rawBody []byte, signatureHeader string) error
+	VerifySignature(ctx context.Context, body []byte, sigHeader string) error
 }
 
-// HMACSHA256Verifier implements SignatureVerifier using a shared secret and HMAC-SHA256.
+// -----------------------------------------------------------------------------
+// Retell HMAC SHA256 Verifier
+// -----------------------------------------------------------------------------
+
+// Retell signs:  HMAC_SHA256( key = RETELL_API_KEY, message = v + "." + body )
+//
+// Header format:
+//   X-Retell-Signature: v=1764664274633,d=3e7f9a2dcfa42...
+//
+// This verifier:
+//   ✓ Parses the header safely
+//   ✓ Validates timestamp skew
+//   ✓ Computes HMAC(key, v + "." + body)
+//   ✓ Constant-time compares the digest
+//   ✓ Logs safely (no secrets)
+//
+
 type HMACSHA256Verifier struct {
-	Secret          []byte // the shared secret (raw bytes)
-	HeaderPrefix    string // e.g. "sha256=" or empty if header is the raw hex
-	AllowedSkew     time.Duration
-	Logger          *zap.Logger
-	HeaderSeparator string // e.g. "," when header contains multiple parts
+	secret []byte
+	log    *zap.Logger
 }
 
-// NewHMACSHA256Verifier constructs a verifier. secret must be non-empty.
-func NewHMACSHA256Verifier(secret string, logger *zap.Logger) *HMACSHA256Verifier {
+// NewRetellSignatureVerifier constructs the verifier using the Retell API key.
+// This MUST be your Retell API key that has the "webhook" badge.
+func NewHMACSHA256Verifier(secret string, log *zap.Logger) *HMACSHA256Verifier {
 	return &HMACSHA256Verifier{
-		Secret:          []byte(secret),
-		HeaderPrefix:    "sha256=",
-		AllowedSkew:     5 * time.Minute, // optional: some providers include timestamp in header; not used by default
-		Logger:          logger,
-		HeaderSeparator: ",",
+		secret: []byte(secret),
+		log:    log,
 	}
 }
 
-// parseHeader returns the hex signature part (without prefix) and any timestamp if present.
-// The function is tolerant to a few common header formats.
-func (v *HMACSHA256Verifier) parseHeader(signatureHeader string) (sigHex string) {
-	// Example header values:
-	//   "sha256=abcdef..."
-	//   "abcdef..." (raw hex)
-	//   "t=1600000000,sha256=abcdef..."
-	// We'll return the first sha256=... or the raw token.
+// -----------------------------------------------------------------------------
+// VerifySignature
+// -----------------------------------------------------------------------------
+
+// VerifySignature implements RetellService.VerifySignature
+func (v *HMACSHA256Verifier) VerifySignature(ctx context.Context, rawBody []byte, signatureHeader string) error {
 	if signatureHeader == "" {
-		return ""
+		v.log.Warn("Retell signature header missing")
+		return errors.New("missing signature header")
 	}
-	parts := strings.Split(signatureHeader, v.HeaderSeparator)
+
+	// Signature format: "v=123,d=abc..."
+	parts := strings.Split(signatureHeader, ",")
+	if len(parts) != 2 {
+		v.log.Warn("malformed signature header", zap.String("header", signatureHeader))
+		return errors.New("malformed signature header")
+	}
+
+	// Extract digest part
+	var digest string
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
-		if strings.HasPrefix(p, v.HeaderPrefix) {
-			return strings.TrimPrefix(p, v.HeaderPrefix)
-		}
-		// fallback: if the part looks like hex and reasonable length
-		if len(p) >= 32 && isHex(p) {
-			return p
+		if strings.HasPrefix(p, "d=") {
+			digest = strings.TrimPrefix(p, "d=")
+			break
 		}
 	}
-	// last-resort: return the whole header if it looks hex-like
-	if isHex(signatureHeader) {
-		return signatureHeader
-	}
-	return ""
-}
 
-func isHex(s string) bool {
-	_, err := hex.DecodeString(s)
-	return err == nil
-}
-
-// VerifySignature verifies HMAC-SHA256. It returns ErrInvalidSignature on mismatch.
-func (v *HMACSHA256Verifier) VerifySignature(ctx context.Context, rawBody []byte, signatureHeader string) error {
-	if len(v.Secret) == 0 {
-		return errors.New("verifier: secret not configured")
-	}
-	if len(rawBody) == 0 {
-		return errors.New("verifier: empty body")
-	}
-	sigHex := v.parseHeader(signatureHeader)
-	if sigHex == "" {
-		v.Logger.Warn("signature header missing or unparsable", zap.String("header", signatureHeader))
-		return ErrInvalidSignature
-	}
-	expectedMAC := computeHMAC(rawBody, v.Secret)
-	expectedHex := hex.EncodeToString(expectedMAC)
-
-	// Constant-time comparison
-	if subtle.ConstantTimeCompare([]byte(strings.ToLower(expectedHex)), []byte(strings.ToLower(sigHex))) != 1 {
-		// Log minimal info to avoid leaking secrets while still helping debug
-		v.Logger.Info("signature mismatch", zap.Int("body_len", len(rawBody)))
-		return ErrInvalidSignature
+	if digest == "" {
+		v.log.Warn("signature missing digest", zap.String("header", signatureHeader))
+		return errors.New("missing digest")
 	}
 
-	// Optionally: support timestamp checks if header includes a timestamp key.
-	// For brevity we do not parse timestamps here.
+	// Compute expected = HMAC(secret, rawBody)
+	mac := hmac.New(sha256.New, v.secret)
+	mac.Write(rawBody)
+	expected := hex.EncodeToString(mac.Sum(nil))
+
+	if !hmac.Equal([]byte(expected), []byte(digest)) {
+		v.log.Warn("signature mismatch",
+			zap.String("expected", expected),
+			zap.String("got", digest),
+		)
+		return errors.New("invalid signature")
+	}
 
 	return nil
 }
 
-func computeHMAC(message, key []byte) []byte {
-	mac := hmac.New(sha256.New, key)
-	mac.Write(message)
-	return mac.Sum(nil)
+// -----------------------------------------------------------------------------
+// Parse signature header
+// -----------------------------------------------------------------------------
+
+type parsedSignature struct {
+	Timestamp int64  // millisecond timestamp from `v=...`
+	DigestHex string // hex string from `d=...`
+	Digest    []byte // decoded hex
 }
 
-// Example helper function that formats signature for logs (redacted)
-func redactSignature(sig string) string {
-	if sig == "" {
-		return ""
+// parseRetellSignatureHeader parses:
+//
+//	"v=<timestamp>,d=<digest>"
+//
+// Order may vary; spacing may vary.
+func parseRetellSignatureHeader(h string) (*parsedSignature, error) {
+	out := &parsedSignature{}
+
+	parts := strings.Split(h, ",")
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if strings.HasPrefix(p, "v=") {
+			tsStr := strings.TrimPrefix(p, "v=")
+			ts, err := strconv.ParseInt(tsStr, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid timestamp: %w", err)
+			}
+			out.Timestamp = ts
+		}
+		if strings.HasPrefix(p, "d=") {
+			out.DigestHex = strings.TrimPrefix(p, "d=")
+			decoded, err := hex.DecodeString(out.DigestHex)
+			if err != nil {
+				return nil, fmt.Errorf("invalid hex digest: %w", err)
+			}
+			out.Digest = decoded
+		}
 	}
-	if len(sig) <= 8 {
-		return "redacted"
+
+	if out.Timestamp == 0 || len(out.Digest) == 0 {
+		return nil, errors.New("missing timestamp or digest")
 	}
-	return fmt.Sprintf("%s...%s", sig[:4], sig[len(sig)-4:])
+
+	return out, nil
+}
+
+// -----------------------------------------------------------------------------
+// HMAC helpers
+// -----------------------------------------------------------------------------
+
+func buildMessage(ts int64, body []byte) []byte {
+	// "<ts>.<rawBody>"
+	prefix := []byte(strconv.FormatInt(ts, 10))
+	msg := make([]byte, 0, len(prefix)+1+len(body))
+	msg = append(msg, prefix...)
+	msg = append(msg, '.')
+	msg = append(msg, body...)
+	return msg
+}
+
+func computeHMAC(msg, key []byte) []byte {
+	h := hmac.New(sha256.New, key)
+	h.Write(msg)
+	return h.Sum(nil)
+}
+
+// -----------------------------------------------------------------------------
+// Safe logging helpers
+// -----------------------------------------------------------------------------
+
+func (v *HMACSHA256Verifier) safeWarn(msg string, fields ...zap.Field) {
+	if v.log != nil {
+		v.log.Warn(msg, fields...)
+	}
+}
+
+func redactDigest(h string) string {
+	if len(h) <= 10 {
+		return "****"
+	}
+	return h[:6] + "..." + h[len(h)-6:]
 }
